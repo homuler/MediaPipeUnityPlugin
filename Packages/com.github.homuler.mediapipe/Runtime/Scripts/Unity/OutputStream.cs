@@ -5,12 +5,55 @@
 // https://opensource.org/licenses/MIT.
 
 using System;
+using System.Collections.Concurrent;
 using System.Threading;
 using System.Threading.Tasks;
 
 namespace Mediapipe.Unity
 {
-  public sealed class OutputStream<T> : IDisposable
+  internal interface IOutputStream
+  {
+    StatusArgs Receive(IntPtr graphPtr, IntPtr packetPtr);
+  }
+
+  // IL2CPP needs a non-generic reverse P/Invoke entry point. Stream IDs
+  // must therefore be unique across packet types, even within a single graph.
+  internal static class OutputStreamCallbacks
+  {
+    // Keep the delegate alive for as long as native graphs may call it.
+    internal static readonly CalculatorGraph.NativePacketCallback Callback = Invoke;
+
+    private static int _Counter;
+    private static readonly ConcurrentDictionary<int, WeakReference<IOutputStream>> _Streams = new();
+
+    internal static int Register(IOutputStream stream)
+    {
+      var id = Interlocked.Increment(ref _Counter);
+      _Streams[id] = new WeakReference<IOutputStream>(stream);
+      return id;
+    }
+
+    internal static void Unregister(int id) => _Streams.TryRemove(id, out _);
+
+    [AOT.MonoPInvokeCallback(typeof(CalculatorGraph.NativePacketCallback))]
+    private static StatusArgs Invoke(IntPtr graphPtr, int streamId, IntPtr packetPtr)
+    {
+      try
+      {
+        if (!_Streams.TryGetValue(streamId, out var entry) || !entry.TryGetTarget(out var stream))
+        {
+          return StatusArgs.NotFound($"OutputStream with id {streamId} is not found, maybe already GCed");
+        }
+        return stream.Receive(graphPtr, packetPtr);
+      }
+      catch (Exception e)
+      {
+        return StatusArgs.Internal(e.ToString());
+      }
+    }
+  }
+
+  public sealed class OutputStream<T> : IDisposable, IOutputStream
   {
     public readonly struct OutputEventArgs
     {
@@ -46,9 +89,6 @@ namespace Mediapipe.Unity
         this.ok = ok;
       }
     }
-
-    private static int _Counter = 0;
-    private static readonly GlobalInstanceTable<int, OutputStream<T>> _InstanceTable = new GlobalInstanceTable<int, OutputStream<T>>(20);
 
     private CalculatorGraph _calculatorGraph;
 
@@ -124,12 +164,11 @@ namespace Mediapipe.Unity
     /// </param>
     public OutputStream(CalculatorGraph calculatorGraph, string streamName, bool observeTimestampBounds = true)
     {
-      _id = Interlocked.Increment(ref _Counter);
       _calculatorGraph = calculatorGraph;
       this.streamName = streamName;
       this.observeTimestampBounds = observeTimestampBounds;
 
-      _InstanceTable.Add(_id, this);
+      _id = OutputStreamCallbacks.Register(this);
     }
 
     public void Dispose()
@@ -146,6 +185,7 @@ namespace Mediapipe.Unity
       }
 
       _isDisposed = true;
+      OutputStreamCallbacks.Unregister(_id);
 
       if (disposing)
       {
@@ -157,7 +197,6 @@ namespace Mediapipe.Unity
     private void DisposeManaged()
     {
       OnReceived = null;
-      _ = _InstanceTable.Remove(_id);
     }
 
     private void DisposeUnmanaged()
@@ -217,7 +256,7 @@ namespace Mediapipe.Unity
 
       if (OnReceived == null)
       {
-        _calculatorGraph.ObserveOutputStream(streamName, _id, InvokeIfOutputStreamFound, observeTimestampBounds);
+        _calculatorGraph.ObserveOutputStream(streamName, _id, OutputStreamCallbacks.Callback, observeTimestampBounds);
       }
 
       if (emptyPacketThresholdMicrosecond <= 0)
@@ -390,31 +429,23 @@ namespace Mediapipe.Unity
       }
     }
 
-    [AOT.MonoPInvokeCallback(typeof(CalculatorGraph.NativePacketCallback))]
-    private static StatusArgs InvokeIfOutputStreamFound(IntPtr graphPtr, int streamId, IntPtr packetPtr)
+    StatusArgs IOutputStream.Receive(IntPtr graphPtr, IntPtr packetPtr)
     {
+      if (_calculatorGraph.mpPtr != graphPtr)
+      {
+        return StatusArgs.InvalidArgument("OutputStream is not linked to the specified CalculatorGraph");
+      }
+
+      var packet = referencePacket;
+      packet.SwitchNativePtr(packetPtr);
       try
       {
-        var isFound = _InstanceTable.TryGetValue(streamId, out var outputStream);
-        if (!isFound)
-        {
-          return StatusArgs.NotFound($"OutputStream with id {streamId} is not found, maybe already GCed");
-        }
-        if (outputStream._calculatorGraph.mpPtr != graphPtr)
-        {
-          return StatusArgs.InvalidArgument($"OutputStream is found, but is not linked to the specified CalclatorGraph");
-        }
-
-        var packet = outputStream.referencePacket;
-        packet.SwitchNativePtr(packetPtr);
-        outputStream.InvokeOnReceived(packet);
-        packet.ReleaseMpResource();
-
+        InvokeOnReceived(packet);
         return StatusArgs.Ok();
       }
-      catch (Exception e)
+      finally
       {
-        return StatusArgs.Internal(e.ToString());
+        packet.ReleaseMpResource();
       }
     }
   }
